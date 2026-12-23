@@ -89,6 +89,7 @@ walk-through; the short version:
    | `OIDC_INTROSPECTION_URL` | e.g. `http://authelia:9091/api/oidc/introspection` |
    | `OIDC_CLIENT_ID` | Defaults to `portainer-mcp` |
    | `OIDC_CLIENT_SECRET` | **Plaintext** secret matching the bcrypt hash in Authelia |
+   | `OIDC_ALLOWED_CLIENT_IDS` | Optional, comma separated. Clients whose access tokens are accepted; default is only `OIDC_CLIENT_ID`. A set list replaces the default |
    | `LOG_LEVEL` | Optional; `debug` for verbose request/auth logs |
 
 3. **Register the OIDC client in Authelia** – add to your

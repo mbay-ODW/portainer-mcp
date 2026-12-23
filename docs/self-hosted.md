@@ -87,6 +87,7 @@ Portainer-version pin is quite strict; remove it from the Compose
 | `OIDC_INTROSPECTION_URL` | yes for OAuth | e.g. `http://authelia:9091/api/oidc/introspection` |
 | `OIDC_CLIENT_ID` | yes for OAuth | Client id registered in Authelia (default `portainer-mcp`) |
 | `OIDC_CLIENT_SECRET` | yes for OAuth | **Plaintext** of the secret whose bcrypt hash is stored in Authelia |
+| `OIDC_ALLOWED_CLIENT_IDS` | no | Comma separated clients whose access tokens are accepted. Default: only `OIDC_CLIENT_ID`; a set list replaces the default |
 | `LOG_LEVEL` | no | `trace`, `debug`, `info` (default), `warn`, `error` |
 
 If neither `MCP_API_KEY` nor a complete OIDC triple is configured the
