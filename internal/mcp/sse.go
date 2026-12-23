@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -27,10 +28,13 @@ import (
 //   - OIDC_INTROSPECTION_URL   : Authelia introspection endpoint (RFC 7662)
 //   - OIDC_CLIENT_ID           : client id used for introspection auth
 //   - OIDC_CLIENT_SECRET       : client secret used for introspection auth
+//   - OIDC_ALLOWED_CLIENT_IDS  : comma separated clients whose tokens are
+//     accepted (optional; default: only OIDC_CLIENT_ID)
 //
 // Auth order on incoming requests:
 //  1. If MCP_API_KEY is set and Authorization == "Bearer <MCP_API_KEY>" → allow
 //  2. If a Bearer token is presented and OIDC vars are set → introspect; allow if active
+//     and issued to an allowed client
 //  3. Otherwise → 401
 //
 // If MCP_API_KEY is empty and OIDC is not fully configured, StartSSE returns an
@@ -41,6 +45,8 @@ func (s *PortainerMCPServer) StartSSE(addr string) error {
 	oidcIntrospectionURL := os.Getenv("OIDC_INTROSPECTION_URL")
 	oidcClientID := os.Getenv("OIDC_CLIENT_ID")
 	oidcClientSecret := os.Getenv("OIDC_CLIENT_SECRET")
+	// Only tokens of these clients count; otherwise every active token of the issuer would pass.
+	allowedClients := allowedClientIDs(oidcClientID, os.Getenv("OIDC_ALLOWED_CLIENT_IDS"))
 
 	authConfigured := mcpAPIKey != "" || (oidcIntrospectionURL != "" && oidcClientID != "" && oidcClientSecret != "")
 
@@ -77,20 +83,13 @@ func (s *PortainerMCPServer) StartSSE(addr string) error {
 	authMiddleware := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
-			authHeader := r.Header.Get("Authorization")
-			authPreview := "(none)"
-			if authHeader != "" {
-				if len(authHeader) > 20 {
-					authPreview = authHeader[:20] + "…"
-				} else {
-					authPreview = authHeader
-				}
-			}
+			// Never log the header itself, not even a prefix: it is the credential.
+			hasAuth := r.Header.Get("Authorization") != ""
 			log.Debug().
 				Str("method", r.Method).
 				Str("path", r.URL.Path).
 				Str("remote", r.RemoteAddr).
-				Str("authorization", authPreview).
+				Bool("authorization_present", hasAuth).
 				Msg("incoming request")
 
 			if !authConfigured {
@@ -98,7 +97,7 @@ func (s *PortainerMCPServer) StartSSE(addr string) error {
 				next.ServeHTTP(w, r)
 				return
 			}
-			ok, reason := authorize(r, mcpAPIKey, oidcIntrospectionURL, oidcClientID, oidcClientSecret)
+			ok, reason := authorize(r, mcpAPIKey, oidcIntrospectionURL, oidcClientID, oidcClientSecret, allowedClients)
 			if ok {
 				log.Debug().Dur("auth_elapsed", time.Since(start)).Msg("auth ok")
 				next.ServeHTTP(w, r)
@@ -107,7 +106,7 @@ func (s *PortainerMCPServer) StartSSE(addr string) error {
 			log.Warn().
 				Str("method", r.Method).
 				Str("path", r.URL.Path).
-				Str("authorization", authPreview).
+				Bool("authorization_present", hasAuth).
 				Str("reason", reason).
 				Dur("auth_elapsed", time.Since(start)).
 				Msg("auth denied – returning 401")
@@ -150,14 +149,14 @@ func (s *PortainerMCPServer) StartSSE(addr string) error {
 //
 // The reason drives the WWW-Authenticate header on the 401 response so OAuth
 // clients can distinguish "refresh your token" from "start over".
-func authorize(r *http.Request, staticKey, introspectURL, clientID, clientSecret string) (bool, string) {
+func authorize(r *http.Request, staticKey, introspectURL, clientID, clientSecret string, allowedClients map[string]struct{}) (bool, string) {
 	auth := r.Header.Get("Authorization")
 	if auth == "" {
 		log.Debug().Msg("no Authorization header")
 		return false, "no_header"
 	}
 
-	if staticKey != "" && auth == "Bearer "+staticKey {
+	if staticKey != "" && subtle.ConstantTimeCompare([]byte(auth), []byte("Bearer "+staticKey)) == 1 {
 		log.Debug().Msg("static MCP_API_KEY Bearer token matched")
 		return true, ""
 	}
@@ -177,12 +176,17 @@ func authorize(r *http.Request, staticKey, introspectURL, clientID, clientSecret
 	}
 
 	token := strings.TrimPrefix(auth, "Bearer ")
+	if token == "" || looksLikeNonAccessToken(token) {
+		log.Warn().Msg("presented token is not an access token – denying")
+		return false, "invalid_token"
+	}
 	log.Debug().Int("token_len", len(token)).Str("introspect_url", introspectURL).Msg("calling OIDC introspection")
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
 	form := url.Values{}
 	form.Set("token", token)
+	form.Set("token_type_hint", "access_token")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, introspectURL, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -206,20 +210,16 @@ func authorize(r *http.Request, staticKey, introspectURL, clientID, clientSecret
 		return false, "invalid_token"
 	}
 
-	var data struct {
-		Active bool   `json:"active"`
-		Sub    string `json:"sub,omitempty"`
-		Scope  string `json:"scope,omitempty"`
-	}
+	var data map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 		log.Error().Err(err).Msg("failed to decode introspection response")
 		return false, "invalid_token"
 	}
-	if !data.Active {
-		log.Warn().Msg("OIDC token not active – denying")
+	if ok, why := checkIntrospection(data, allowedClients); !ok {
+		log.Warn().Str("why", why).Msg("OIDC token rejected – denying")
 		return false, "invalid_token"
 	}
-	log.Debug().Str("sub", data.Sub).Str("scope", data.Scope).Msg("OIDC token active – allowing")
+	log.Debug().Msg("OIDC token active and issued to an allowed client – allowing")
 	return true, ""
 }
 
