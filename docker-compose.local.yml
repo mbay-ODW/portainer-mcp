@@ -17,6 +17,8 @@ services:
     restart: unless-stopped
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-debug}
+      # Local only (port bound to 127.0.0.1): run without auth
+      - ALLOW_NO_AUTH=true
       - MCP_TRANSPORT=sse
       - PORT=8000
       # Portainer connection – use the public Portainer URL when running
