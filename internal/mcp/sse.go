@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,8 +33,9 @@ import (
 //  2. If a Bearer token is presented and OIDC vars are set → introspect; allow if active
 //  3. Otherwise → 401
 //
-// If MCP_API_KEY is empty and OIDC is not configured, all requests are allowed
-// (useful for local development).
+// If MCP_API_KEY is empty and OIDC is not fully configured, StartSSE returns an
+// error instead of serving. ALLOW_NO_AUTH=true lets all requests pass (local
+// development only).
 func (s *PortainerMCPServer) StartSSE(addr string) error {
 	mcpAPIKey := os.Getenv("MCP_API_KEY")
 	oidcIntrospectionURL := os.Getenv("OIDC_INTROSPECTION_URL")
@@ -46,6 +48,16 @@ func (s *PortainerMCPServer) StartSSE(addr string) error {
 		Bool("static_token", mcpAPIKey != "").
 		Bool("oidc_introspection", oidcIntrospectionURL != "" && oidcClientID != "" && oidcClientSecret != "").
 		Msg("SSE auth config")
+
+	// Fail closed: without any credentials configured the server must not start.
+	if !authConfigured {
+		switch strings.ToLower(os.Getenv("ALLOW_NO_AUTH")) {
+		case "1", "true", "yes":
+			log.Warn().Msg("ALLOW_NO_AUTH set - ALL requests pass unauthenticated")
+		default:
+			return errors.New("neither MCP_API_KEY nor a complete OIDC triple configured, refusing to start (set ALLOW_NO_AUTH=true for local dev only)")
+		}
+	}
 
 	// "/sse" + "/messages/" – same convention as the Python/TS MCP SDKs and
 	// the other MCP servers in this stack (used by Claude Desktop and older
